@@ -28,6 +28,14 @@ const CONTROL_CHARACTER: u8 = 0xff;
 const MAX_INCREMENTER: u64 = 0xffffffffffff;
 
 static KERNEL_SRC: &str = include_str!("./kernels/keccak256.cl");
+static KERNEL_SRC_ZKSYNC: &str = include_str!("./kernels/keccak256_zksync.cl");
+
+/// Precomputed keccak256("zksyncCreate2") prefix (32 bytes)
+const ZKSYNC_CREATE2_PREFIX: [u8; 32] = [
+    0x20, 0x20, 0xdb, 0xa9, 0x1b, 0x30, 0xcc, 0x00, 0x06, 0x18, 0x8a, 0xf7, 0x94, 0xc2, 0xfb,
+    0x30, 0xdd, 0x85, 0x20, 0xdb, 0x7e, 0x2c, 0x08, 0x8b, 0x7f, 0xc7, 0xc1, 0x03, 0xc0, 0x0c,
+    0xa4, 0x94,
+];
 
 /// Requires three hex-encoded arguments: the address of the contract that will
 /// be calling CREATE2, the address of the caller of said contract *(assuming
@@ -38,6 +46,10 @@ static KERNEL_SRC: &str = include_str!("./kernels/keccak256.cl");
 /// of three optional values may be provided: a device to target for OpenCL GPU
 /// search, a threshold for leading zeroes to search for, and a threshold for
 /// total zeroes to search for.
+///
+/// For zkSync mode (--zksync), three hex-encoded arguments are required:
+/// the sender address (padded to 32 bytes), the zksolc bytecode hash, and
+/// the keccak-256 hash of the ABI-encoded constructor input.
 pub struct Config {
     pub factory_address: [u8; 20],
     pub calling_address: [u8; 20],
@@ -45,6 +57,13 @@ pub struct Config {
     pub gpu_device: u8,
     pub leading_zeroes_threshold: u8,
     pub total_zeroes_threshold: u8,
+    pub zksync: bool,
+    /// zkSync: sender address (20 bytes, will be left-padded to 32 in the formula)
+    pub zk_sender: [u8; 20],
+    /// zkSync: bytecodeHash from zksolc (32 bytes)
+    pub zk_bytecode_hash: [u8; 32],
+    /// zkSync: keccak256(constructorInput) (32 bytes)
+    pub zk_constructor_input_hash: [u8; 32],
 }
 
 /// Validate the provided arguments and construct the Config struct.
@@ -53,9 +72,15 @@ impl Config {
         // get args, skipping first arg (program name)
         args.next();
 
-        let Some(factory_address_string) = args.next() else {
-            return Err("didn't get a factory_address argument");
-        };
+        // check for --zksync flag
+        let first_arg = args.next().ok_or("no arguments provided")?;
+
+        if first_arg == "--zksync" {
+            return Self::new_zksync(args);
+        }
+
+        // EVM mode: first_arg is factory_address
+        let factory_address_string = first_arg;
         let Some(calling_address_string) = args.next() else {
             return Err("didn't get a calling_address argument");
         };
@@ -123,6 +148,87 @@ impl Config {
             gpu_device,
             leading_zeroes_threshold,
             total_zeroes_threshold,
+            zksync: false,
+            zk_sender: [0; 20],
+            zk_bytecode_hash: [0; 32],
+            zk_constructor_input_hash: [0; 32],
+        })
+    }
+
+    fn new_zksync(mut args: std::env::Args) -> Result<Self, &'static str> {
+        let Some(sender_string) = args.next() else {
+            return Err("didn't get a sender argument (zkSync mode)");
+        };
+        let Some(bytecode_hash_string) = args.next() else {
+            return Err("didn't get a bytecode_hash argument (zkSync mode)");
+        };
+        let Some(constructor_input_hash_string) = args.next() else {
+            return Err("didn't get a constructor_input_hash argument (zkSync mode)");
+        };
+
+        let gpu_device_string = match args.next() {
+            Some(arg) => arg,
+            None => String::from("255"),
+        };
+        let leading_zeroes_threshold_string = match args.next() {
+            Some(arg) => arg,
+            None => String::from("3"),
+        };
+        let total_zeroes_threshold_string = match args.next() {
+            Some(arg) => arg,
+            None => String::from("5"),
+        };
+
+        let Ok(sender_vec) = hex::decode(sender_string) else {
+            return Err("could not decode sender address argument");
+        };
+        let Ok(bytecode_hash_vec) = hex::decode(bytecode_hash_string) else {
+            return Err("could not decode bytecode hash argument");
+        };
+        let Ok(constructor_input_hash_vec) = hex::decode(constructor_input_hash_string) else {
+            return Err("could not decode constructor input hash argument");
+        };
+
+        let Ok(zk_sender) = sender_vec.try_into() else {
+            return Err("invalid length for sender address (expected 20 bytes)");
+        };
+        let Ok(zk_bytecode_hash): Result<[u8; 32], _> = bytecode_hash_vec.try_into() else {
+            return Err("invalid length for bytecode hash (expected 32 bytes)");
+        };
+        let Ok(zk_constructor_input_hash): Result<[u8; 32], _> =
+            constructor_input_hash_vec.try_into()
+        else {
+            return Err("invalid length for constructor input hash (expected 32 bytes)");
+        };
+
+        let Ok(gpu_device) = gpu_device_string.parse::<u8>() else {
+            return Err("invalid gpu device value");
+        };
+        let Ok(leading_zeroes_threshold) = leading_zeroes_threshold_string.parse::<u8>() else {
+            return Err("invalid leading zeroes threshold value supplied");
+        };
+        let Ok(total_zeroes_threshold) = total_zeroes_threshold_string.parse::<u8>() else {
+            return Err("invalid total zeroes threshold value supplied");
+        };
+
+        if leading_zeroes_threshold > 20 {
+            return Err("invalid value for leading zeroes threshold argument. (valid: 0..=20)");
+        }
+        if total_zeroes_threshold > 20 && total_zeroes_threshold != 255 {
+            return Err("invalid value for total zeroes threshold argument. (valid: 0..=20 | 255)");
+        }
+
+        Ok(Self {
+            factory_address: [0; 20],
+            calling_address: [0; 20],
+            init_code_hash: [0; 32],
+            gpu_device,
+            leading_zeroes_threshold,
+            total_zeroes_threshold,
+            zksync: true,
+            zk_sender,
+            zk_bytecode_hash,
+            zk_constructor_input_hash,
         })
     }
 }
@@ -543,6 +649,329 @@ pub fn gpu(config: Config) -> ocl::Result<()> {
     }
 }
 
+/// zkSync CREATE2 CPU miner.
+///
+/// The 160-byte preimage:
+///   prefix(32) + sender_padded(32) + salt(32) + bytecodeHash(32) + constructorInputHash(32)
+///
+/// Salt structure: 26 random bytes + 6 nonce bytes = 32 bytes
+pub fn cpu_zksync(config: Config) -> Result<(), Box<dyn Error>> {
+    let file = output_file();
+    let rewards = Reward::new();
+
+    // sender left-padded to 32 bytes (12 zero bytes + 20 address bytes)
+    let mut sender_padded = [0u8; 32];
+    sender_padded[12..].copy_from_slice(&config.zk_sender);
+
+    loop {
+        // header: prefix(32) + sender_padded(32) + salt_random(26) = 90 bytes
+        let mut header = [0u8; 90];
+        header[0..32].copy_from_slice(&ZKSYNC_CREATE2_PREFIX);
+        header[32..64].copy_from_slice(&sender_padded);
+        header[64..90].copy_from_slice(&FixedBytes::<26>::random()[..]);
+
+        // pre-hash the static + random portion
+        let mut hash_header = Keccak::v256();
+        hash_header.update(&header);
+
+        // iterate over a 6-byte nonce and compute each address
+        (0..MAX_INCREMENTER)
+            .into_par_iter()
+            .for_each(|nonce| {
+                let nonce_bytes = nonce.to_le_bytes();
+                let nonce_segment = &nonce_bytes[..6];
+
+                let mut hash = hash_header.clone();
+                hash.update(nonce_segment);
+                hash.update(&config.zk_bytecode_hash);
+                hash.update(&config.zk_constructor_input_hash);
+
+                let mut res: [u8; 32] = [0; 32];
+                hash.finalize(&mut res);
+
+                // get the address (last 20 bytes of hash)
+                let address = <&Address>::try_from(&res[12..]).unwrap();
+
+                // count total and leading zero bytes
+                let mut total = 0;
+                let mut leading = 21;
+                for (i, &b) in address.iter().enumerate() {
+                    if b == 0 {
+                        total += 1;
+                    } else if leading == 21 {
+                        leading = i;
+                    }
+                }
+
+                if total < 3 {
+                    return;
+                }
+
+                let key = leading * 20 + total;
+                let reward_amount = rewards.get(&key);
+                if reward_amount.is_none() {
+                    return;
+                }
+
+                // full 32-byte salt: 26 random + 6 nonce
+                let full_salt = format!(
+                    "0x{}{}",
+                    hex::encode(&header[64..90]),
+                    hex::encode(nonce_segment)
+                );
+
+                let output = format!(
+                    "{full_salt} => {address} => {}",
+                    reward_amount.unwrap_or("0")
+                );
+                println!("{output}");
+
+                file.lock_exclusive().expect("Couldn't lock file.");
+                writeln!(&file, "{output}")
+                    .expect("Couldn't write to `efficient_addresses.txt` file.");
+                file.unlock().expect("Couldn't unlock file.");
+            });
+    }
+}
+
+/// zkSync CREATE2 GPU miner using OpenCL.
+///
+/// The 160-byte preimage:
+///   prefix(32) + sender_padded(32) + salt(32) + bytecodeHash(32) + constructorInputHash(32)
+///
+/// Salt structure for GPU: 24 random bytes + 4 global_id + 4 nonce = 32 bytes
+pub fn gpu_zksync(config: Config) -> ocl::Result<()> {
+    println!(
+        "Setting up experimental OpenCL miner (zkSync mode) using device {}...",
+        config.gpu_device
+    );
+
+    let file = output_file();
+    let rewards = Reward::new();
+
+    let mut found: u64 = 0;
+    let mut found_list: Vec<String> = vec![];
+
+    let term = Term::stdout();
+
+    let platform = Platform::new(ocl::core::default_platform()?);
+    let device = Device::by_idx_wrap(platform, config.gpu_device as usize)?;
+    let context = Context::builder()
+        .platform(platform)
+        .devices(device)
+        .build()?;
+
+    let program = Program::builder()
+        .devices(device)
+        .src(mk_kernel_src_zksync(&config))
+        .build(&context)?;
+
+    let queue = Queue::new(&context, device, None)?;
+    let ocl_pq = ProQue::new(context, queue, program, Some(WORK_SIZE));
+
+    let mut rng = thread_rng();
+
+    let start_time: f64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+
+    let mut rate: f64 = 0.0;
+    let mut cumulative_nonce: u64 = 0;
+    let mut previous_time: f64 = 0.0;
+    let mut work_duration_millis: u64 = 0;
+
+    loop {
+        // 24 random bytes for the salt
+        let salt = FixedBytes::<24>::random();
+
+        let message_buffer = Buffer::builder()
+            .queue(ocl_pq.queue().clone())
+            .flags(MemFlags::new().read_only())
+            .len(24)
+            .copy_host_slice(&salt[..])
+            .build()?;
+
+        let mut nonce: [u32; 1] = rng.gen();
+        let mut view_buf = [0; 8];
+
+        let mut nonce_buffer = Buffer::builder()
+            .queue(ocl_pq.queue().clone())
+            .flags(MemFlags::new().read_only())
+            .len(1)
+            .copy_host_slice(&nonce)
+            .build()?;
+
+        let mut solutions: Vec<u64> = vec![0; 1];
+        let solutions_buffer = Buffer::builder()
+            .queue(ocl_pq.queue().clone())
+            .flags(MemFlags::new().write_only())
+            .len(1)
+            .copy_host_slice(&solutions)
+            .build()?;
+
+        loop {
+            let kern = ocl_pq
+                .kernel_builder("hashMessage")
+                .arg_named("message", None::<&Buffer<u8>>)
+                .arg_named("nonce", None::<&Buffer<u32>>)
+                .arg_named("solutions", None::<&Buffer<u64>>)
+                .build()?;
+
+            kern.set_arg("message", Some(&message_buffer))?;
+            kern.set_arg("nonce", Some(&nonce_buffer))?;
+            kern.set_arg("solutions", &solutions_buffer)?;
+
+            unsafe { kern.enq()? };
+
+            let mut now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let current_time = now.as_secs() as f64;
+            let print_output = current_time - previous_time > 0.99;
+            previous_time = current_time;
+
+            if print_output {
+                term.clear_screen()?;
+
+                let total_runtime = current_time - start_time;
+                let total_runtime_hrs = total_runtime as u64 / 3600;
+                let total_runtime_mins = (total_runtime as u64 - total_runtime_hrs * 3600) / 60;
+                let total_runtime_secs = total_runtime
+                    - (total_runtime_hrs * 3600) as f64
+                    - (total_runtime_mins * 60) as f64;
+
+                let work_rate: u128 = WORK_FACTOR * cumulative_nonce as u128;
+                if total_runtime > 0.0 {
+                    rate = 1.0 / total_runtime;
+                }
+
+                LittleEndian::write_u64(&mut view_buf, (nonce[0] as u64) << 32);
+
+                let height = terminal_size().map(|(_w, Height(h))| h).unwrap_or(10);
+
+                term.write_line(&format!(
+                    "total runtime: {}:{:02}:{:02} ({} cycles)\t\t\t\
+                     work size per cycle: {} [zkSync mode]",
+                    total_runtime_hrs,
+                    total_runtime_mins,
+                    total_runtime_secs,
+                    cumulative_nonce,
+                    WORK_SIZE.separated_string(),
+                ))?;
+
+                term.write_line(&format!(
+                    "rate: {:.2} million attempts per second\t\t\t\
+                     total found this run: {}",
+                    work_rate as f64 * rate,
+                    found
+                ))?;
+
+                term.write_line(&format!(
+                    "current search space: {}xxxxxxxx{:08x}\t\t\
+                     threshold: {} leading or {} total zeroes",
+                    hex::encode(salt),
+                    BigEndian::read_u64(&view_buf),
+                    config.leading_zeroes_threshold,
+                    config.total_zeroes_threshold
+                ))?;
+
+                let rows = if height < 5 { 1 } else { height as usize - 4 };
+                let last_rows: Vec<String> = found_list.iter().cloned().rev().take(rows).collect();
+                let ordered: Vec<String> = last_rows.iter().cloned().rev().collect();
+                let recently_found = &ordered.join("\n");
+                term.write_line(recently_found)?;
+            }
+
+            cumulative_nonce += 1;
+
+            let work_start_time_millis =
+                now.as_secs() * 1000 + now.subsec_nanos() as u64 / 1000000;
+
+            if work_duration_millis != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    work_duration_millis * 980 / 1000,
+                ));
+            }
+
+            solutions_buffer.read(&mut solutions).enq()?;
+
+            now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            work_duration_millis = (now.as_secs() * 1000 + now.subsec_nanos() as u64 / 1000000)
+                - work_start_time_millis;
+
+            if solutions[0] != 0 {
+                break;
+            }
+
+            nonce[0] += 1;
+
+            nonce_buffer = Buffer::builder()
+                .queue(ocl_pq.queue().clone())
+                .flags(MemFlags::new().read_write())
+                .len(1)
+                .copy_host_slice(&nonce)
+                .build()?;
+        }
+
+        // verify and output each solution
+        for &solution in &solutions {
+            if solution == 0 {
+                continue;
+            }
+
+            let solution = solution.to_le_bytes();
+
+            // reconstruct 160-byte message
+            let mut msg = [0u8; 160];
+            msg[0..32].copy_from_slice(&ZKSYNC_CREATE2_PREFIX);
+            // sender padded (12 zero bytes already in msg, then 20 address bytes)
+            msg[44..64].copy_from_slice(&config.zk_sender);
+            // salt: 24 random + 8 solution
+            msg[64..88].copy_from_slice(&salt[..]);
+            msg[88..96].copy_from_slice(&solution);
+            msg[96..128].copy_from_slice(&config.zk_bytecode_hash);
+            msg[128..160].copy_from_slice(&config.zk_constructor_input_hash);
+
+            let mut hash = Keccak::v256();
+            hash.update(&msg);
+            let mut res: [u8; 32] = [0; 32];
+            hash.finalize(&mut res);
+
+            let address = <&Address>::try_from(&res[12..]).unwrap();
+
+            let mut total = 0;
+            let mut leading = 0;
+            for (i, &b) in address.iter().enumerate() {
+                if b == 0 {
+                    total += 1;
+                } else if leading == 0 {
+                    leading = i;
+                }
+            }
+
+            let key = leading * 20 + total;
+            let reward = rewards.get(&key).unwrap_or("0");
+
+            // full 32-byte salt = 24 random + 8 solution nonce
+            let output = format!(
+                "0x{}{} => {} => {}",
+                hex::encode(salt),
+                hex::encode(solution),
+                address,
+                reward,
+            );
+
+            let show = format!("{output} ({leading} / {total})");
+            found_list.push(show.to_string());
+
+            file.lock_exclusive().expect("Couldn't lock file.");
+            writeln!(&file, "{output}")
+                .expect("Couldn't write to `efficient_addresses.txt` file.");
+            file.unlock().expect("Couldn't unlock file.");
+            found += 1;
+        }
+    }
+}
+
 #[track_caller]
 fn output_file() -> File {
     OpenOptions::new()
@@ -573,4 +1002,146 @@ fn mk_kernel_src(config: &Config) -> String {
     src.push_str(KERNEL_SRC);
 
     src
+}
+
+/// Creates the OpenCL kernel source code for zkSync CREATE2 mode.
+/// Defines S_1..S_64 (prefix + sender), S_97..S_128 (bytecodeHash),
+/// and S_129..S_160 (constructorInputHash). S_65..S_96 (salt) are variable.
+fn mk_kernel_src_zksync(config: &Config) -> String {
+    let mut src = String::with_capacity(4096 + KERNEL_SRC_ZKSYNC.len());
+
+    // sender left-padded to 32 bytes
+    let mut sender_padded = [0u8; 32];
+    sender_padded[12..].copy_from_slice(&config.zk_sender);
+
+    // S_1..S_32: ZKSYNC_CREATE2_PREFIX (bytes 0-31)
+    for (i, &b) in ZKSYNC_CREATE2_PREFIX.iter().enumerate() {
+        writeln!(src, "#define S_{} {}u", i + 1, b).unwrap();
+    }
+
+    // S_33..S_64: sender_padded (bytes 32-63)
+    for (i, &b) in sender_padded.iter().enumerate() {
+        writeln!(src, "#define S_{} {}u", i + 33, b).unwrap();
+    }
+
+    // S_65..S_96 are the salt (variable, not defined)
+
+    // S_97..S_128: bytecodeHash (bytes 96-127)
+    for (i, &b) in config.zk_bytecode_hash.iter().enumerate() {
+        writeln!(src, "#define S_{} {}u", i + 97, b).unwrap();
+    }
+
+    // S_129..S_160: constructorInputHash (bytes 128-159)
+    for (i, &b) in config.zk_constructor_input_hash.iter().enumerate() {
+        writeln!(src, "#define S_{} {}u", i + 129, b).unwrap();
+    }
+
+    let lz = config.leading_zeroes_threshold;
+    writeln!(src, "#define LEADING_ZEROES {lz}").unwrap();
+    let tz = config.total_zeroes_threshold;
+    writeln!(src, "#define TOTAL_ZEROES {tz}").unwrap();
+
+    src.push_str(KERNEL_SRC_ZKSYNC);
+
+    src
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tiny_keccak::{Hasher, Keccak};
+
+    #[test]
+    fn verify_zksync_prefix_constant() {
+        let mut hasher = Keccak::v256();
+        hasher.update(b"zksyncCreate2");
+        let mut prefix = [0u8; 32];
+        hasher.finalize(&mut prefix);
+        assert_eq!(prefix, ZKSYNC_CREATE2_PREFIX, "ZKSYNC_CREATE2_PREFIX constant is incorrect");
+    }
+
+    #[test]
+    fn verify_mined_address() {
+        let sender = hex::decode("0000000000000000000000000000000000010000").unwrap();
+        let salt = hex::decode("5885f89bacc5267b6e583f0021ec8eb6fc6a9f8aca6405a14269a36937000004").unwrap();
+        let bytecode_hash = hex::decode("0100002de2a4f8ad388054a581dd38d04f8caa0cc1647034494351fecb597e06").unwrap();
+        let constructor_input_hash = hex::decode("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470").unwrap();
+
+        let mut msg = Vec::with_capacity(160);
+        msg.extend_from_slice(&ZKSYNC_CREATE2_PREFIX);
+        msg.extend_from_slice(&[0u8; 12]); // left-pad sender
+        msg.extend_from_slice(&sender);
+        msg.extend_from_slice(&salt);
+        msg.extend_from_slice(&bytecode_hash);
+        msg.extend_from_slice(&constructor_input_hash);
+        assert_eq!(msg.len(), 160);
+
+        let mut hasher = Keccak::v256();
+        hasher.update(&msg);
+        let mut res = [0u8; 32];
+        hasher.finalize(&mut res);
+
+        let address = &res[12..32];
+        let expected = hex::decode("00000043650d847f7f7c7c9974ca2d532e5addeb").unwrap();
+        assert_eq!(address, expected.as_slice(), "Mined address does not match expected!");
+    }
+
+    /// Helper to verify a zkSync CREATE2 address
+    fn verify_zksync_address(sender_hex: &str, salt_hex: &str, bytecode_hash_hex: &str, constructor_input_hash_hex: &str, expected_addr_hex: &str) {
+        let sender = hex::decode(sender_hex).unwrap();
+        let salt = hex::decode(salt_hex).unwrap();
+        let bytecode_hash = hex::decode(bytecode_hash_hex).unwrap();
+        let constructor_input_hash = hex::decode(constructor_input_hash_hex).unwrap();
+
+        let mut msg = Vec::with_capacity(160);
+        msg.extend_from_slice(&ZKSYNC_CREATE2_PREFIX);
+        msg.extend_from_slice(&[0u8; 12]);
+        msg.extend_from_slice(&sender);
+        msg.extend_from_slice(&salt);
+        msg.extend_from_slice(&bytecode_hash);
+        msg.extend_from_slice(&constructor_input_hash);
+        assert_eq!(msg.len(), 160);
+
+        let mut hasher = Keccak::v256();
+        hasher.update(&msg);
+        let mut res = [0u8; 32];
+        hasher.finalize(&mut res);
+
+        let address = &res[12..32];
+        let expected = hex::decode(expected_addr_hex).unwrap();
+        assert_eq!(address, expected.as_slice(), "Address mismatch!");
+    }
+
+    #[test]
+    fn verify_hopv2_implementation() {
+        verify_zksync_address(
+            "0000000000000000000000000000000000010000",
+            "070c0543fb5ab610f6ecdaaae669b426a7e12436fecbfec15b6963bf54000010",
+            "0100075b76ae9ac5481afa04f066daeb43f25b709358040665df9acce858942a",
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+            "00000001Fc41bB036e7e894F70879F7cA8a4adFc",
+        );
+    }
+
+    #[test]
+    fn verify_hopv2_proxy() {
+        verify_zksync_address(
+            "0000000000000000000000000000000000010000",
+            "53a08a10d007da760c7dfc6c9b327cb1a5d871f9cd0dc1d98091831072010008",
+            "010000cfc5ec4899fe1afb5ee91e52433aa1089de03eb4fbe3dbb67dc1a6f55a",
+            "bc82984f42f0621d26c4816c739d696bf7eac32390f8a0c8998837fa0c7eb6ea",
+            "0000000175B6B4DDe153c7aE06E4F0b27eEe42DF",
+        );
+    }
+
+    #[test]
+    fn verify_hopv2_remote_admin() {
+        verify_zksync_address(
+            "0000000000000000000000000000000000010000",
+            "de7132b04e420f266d0dd26cb34b7b4e2540d5fe9a55b55620fce04cdc018021",
+            "0100008bc5b4435f4bf1420fec25c30c5d5a001616032a936e255af46b1a2fd8",
+            "61aa4b87986ffe87b689d8db48cf9973e2eddba9289a68a6732afe30f75b654b",
+            "0000000221a0682d34a635ecAa38C98b31EfFc51",
+        );
+    }
 }
